@@ -472,11 +472,11 @@ FAKE
   # A path package outside the app dir (a .roc file), and a path platform with an object file.
   dproject d22b
   mkdir -p ../shared-d22 ../plat-d22; touch -d 2026-01-01T00:00:00 ../shared-d22/main.roc ../plat-d22/main.roc; touch ../shared-d22/Util.roc
-  sed -i 's|^app \[event!\] {|app [event!] {\n\tshared: "../shared-d22/main.roc",|' main.roc; touch -d 2026-01-01T00:00:00 main.roc
+  awk '{ print } /^app \[event!\] \{/ { print "\tshared: \"../shared-d22/main.roc\"," }' main.roc > main.roc.new && mv main.roc.new main.roc; touch -d 2026-01-01T00:00:00 main.roc
   PATH=$DPATH "$CFW" deploy >out 2>err; code=$?
   [ $code = 1 ] && has err 'app.wasm is older than ./../shared-d22/Util.roc' && ok "deploy: age check, a .roc file of a path package outside the app dir" || { bad "deploy: age check path package (code $code)"; cat err; }
   touch -d 2026-01-01T00:00:00 ../shared-d22/Util.roc; touch ../plat-d22/libhost.a
-  sed -i 's|^\tshared: .*|\tshared: "../shared-d22/main.roc",\n\thost: "../plat-d22/main.roc",|' main.roc; touch -d 2026-01-01T00:00:00 main.roc
+  awk '/^\tshared: / { print "\tshared: \"../shared-d22/main.roc\","; print "\thost: \"../plat-d22/main.roc\","; next } { print }' main.roc > main.roc.new && mv main.roc.new main.roc; touch -d 2026-01-01T00:00:00 main.roc
   PATH=$DPATH "$CFW" deploy >out 2>err; code=$?
   [ $code = 1 ] && has err 'app.wasm is older than ./../plat-d22/libhost.a' && ok "deploy: age check, an object file of a path platform dir" || { bad "deploy: age check object (code $code)"; cat err; }
   rm -rf ../shared-d22 ../plat-d22
