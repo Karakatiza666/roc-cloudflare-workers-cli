@@ -397,7 +397,7 @@ FAKE
   # The deploy applied (exit 1 after it applied): the status shows the new version, so the smoke checks run. Passed: exit 0.
   dproject d20
   WR_DEPLOY_CODE=1 PATH=$DPATH "$CFW" deploy --url "$BASE" --smoke /health --wait 0 --message m20 >out 2>err; code=$?
-  [ $code = 0 ] && [ "$(grep -c '^deployments status' "$WR_LOG")" = 2 ] && has out '^smoke ok   GET /health' && has out '^deploy: done' && has err 'the status read shows v-new' && ! grep -q '^rollback' "$WR_LOG" \
+  [ $code = 0 ] && [ "$(grep -c '^deployments status' "$WR_LOG")" = 2 ] && has out '^smoke ok   GET /health' && has out '^deploy: done' && has err 'the status read shows v-new' && ! grep -q '^rollback' "$WR_LOG" && ! grep -qv 'override=-$' "$WR_STATE/requests.log" \
     && ok "deploy: versions deploy failed but applied, status shows the new version, smoke checks run" || { bad "deploy: failed deploy that applied (code $code)"; cat out err "$WR_LOG"; }
   # The same, and a smoke check fails: the normal rollback, exit 3.
   dproject d20b
