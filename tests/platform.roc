@@ -96,3 +96,11 @@ expect {
 	bad = Platform.fallback_note({ alias: "pf", why: BadOutput }).contains("gave no directory")
 	no_tln and failed and bad
 }
+
+# The directories of the path entries of the header (path packages and a path platform): the dirs that the build reads.
+expect {
+	text = "app [event!] {\n\tpf: platform \"../../platform/main.roc\",\n\tlib: \"lib/main.roc\",\n\troot: \"main2.roc\",\n\tother: \"https://github.com/roc-lang/unicode/releases/download/4.2.0/4W8SHzvwet9hH9qZewJ1J1CVQoH7YKA6zyijWFTB3y1w.tar.zst\",\n}\n\nimport pf.Worker\n"
+	Platform.path_dirs({ text, app_dir: "app" }) == Ok(["app/../../platform", "app/lib", "app"])
+		and Platform.path_dirs({ text: app_with(url), app_dir: "." }) == Ok([])
+			and Platform.path_dirs({ text: "main! = |_| Ok({})\n", app_dir: "." }) == Err(NoHeader)
+}

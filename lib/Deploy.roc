@@ -145,6 +145,7 @@ Deploy :: [].{
 			Unset => Bool.True
 		}
 		url = if f.url != "" f.url else s.url
+		worker = if f.worker != "" f.worker else s.worker
 		smoke = s.smoke.concat(f.smoke)
 		migrate = s.migrate.concat(f.migrate)
 		if percent < 1 or percent > 100 {
@@ -159,6 +160,8 @@ Deploy :: [].{
 			Err("the URL ${url} does not start with https:// or http://")
 		} else if f.env != "" and f.url == "" and !s.url_env and !smoke.is_empty() {
 			Err("--env ${f.env}: the url of [deploy] in roc-cfw.toml is the URL of the Worker with no env, so the smoke checks would read another Worker. Set url in [deploy.env.${f.env}], or give --url")
+		} else if worker != "" and !Deploy.worker_ok(worker) {
+			Err("the name ${worker} is not a valid Worker name for a version override (lower case letters, digits, - _ . and the first a letter)")
 		} else if migrate.any(|m| m == "") {
 			Err("--migrate needs a D1 binding name")
 		} else {
@@ -171,6 +174,7 @@ Deploy :: [].{
 				percent,
 				migrate,
 				url,
+				worker,
 				smoke,
 				wait,
 				timeout,
@@ -234,6 +238,124 @@ Deploy :: [].{
 			_ => Err(Split(sorted.map(|v| (v.version_id, Deploy.percent_text(v.percentage)))))
 		}
 	}
+
+	## The versions of a deployment from the stdout of `wrangler deployments status --json` (the same lenient read as `live`).
+	versions_of : Str -> Try(List({ version_id : Str, percentage : Dec }), [Unreadable])
+	versions_of = |stdout| {
+		parsed : Try({ versions : List({ version_id : Str, percentage : Dec }) }, _)
+		parsed = Json.parse(json_part(stdout))
+		match parsed {
+			Ok({ versions: v }) => Ok(v)
+			Err(_) => Err(Unreadable)
+		}
+	}
+
+	## What the Worker serves after a failed `versions deploy`, from one read of `wrangler deployments status --json`.
+	## `Live`: the new version has traffic (all of it, or its part of a gradual deploy), so the deploy worked. The list is
+	## the versions with their percent. `Unchanged`: only the old version has traffic. `Unknown(why)`: the read failed, or
+	## it shows something else (the text says what).
+	deploy_state : { code : I32, out : Str, new : Str, old : Str } -> [Live(List((Str, Str))), Unchanged, Unknown(Str)]
+	deploy_state = |r| {
+		if r.code != 0 {
+			return Unknown("wrangler deployments status exited with ${r.code.to_str()}")
+		}
+		versions = match Deploy.versions_of(r.out) {
+			Ok(v) => v
+			Err(Unreadable) => return Unknown("the output of wrangler deployments status has no list of versions")
+		}
+		sorted = versions.sort_with(|a, b| b.percentage.order_relative_to(a.percentage))
+		shown = sorted.map(|v| (v.version_id, Deploy.percent_text(v.percentage)))
+		serves = |id| versions.any(|v| v.version_id == id and v.percentage > 0)
+		if serves(r.new) {
+			Live(shown)
+		} else if r.old != "" and serves(r.old) and versions.all(|v| v.version_id == r.old or v.percentage == 0) {
+			Unchanged
+		} else {
+			listing = if shown.is_empty() "no version" else Str.join_with(shown.map(|(id, pct)| "${id} ${pct}%"), ", ")
+			Unknown("the deployment shows ${listing}")
+		}
+	}
+
+	## The stop message when the status read shows that a failed `versions deploy` did not apply.
+	unchanged_message : Plan, { new : Str, old : Str, code : I32 } -> Str
+	unchanged_message = |_p, r| "wrangler versions deploy exited with ${r.code.to_str()}. The status read shows only ${r.old} with traffic, so the deploy did not apply. Nothing changed: the live version is ${r.old} (${r.new} is uploaded, not deployed)."
+
+	## The stop message when the state after a failed `versions deploy` cannot be found: the exact command, and what each answer means.
+	unknown_message : Plan, { new : Str, old : Str, code : I32, why : Str } -> Str
+	unknown_message = |p, r| {
+		status = Deploy.shell("wrangler", Deploy.status_args(p))
+		next = if r.old == "" {
+			"If it shows ${r.new}, the deploy worked: this was a first deploy, so there is no older version (next commands: ${Str.join_with(Deploy.first_next(p), "; ")})."
+		} else {
+			"If it shows only ${r.old}, nothing changed. If it shows ${r.new}, the deploy worked: check the Worker, and to go back run ${Deploy.shell("wrangler", Deploy.rollback_args(p, r.old, "roc-cfw rollback"))}."
+		}
+		"wrangler versions deploy exited with ${r.code.to_str()}, and roc-cfw could not find the state: ${r.why}. The new version ${r.new} may have traffic (old version: ${if r.old == "" "none" else r.old}). Check it with: ${status} ${next}"
+	}
+
+	## Whether a smoke check needs a version override to reach the new version: a gradual deploy (the old version has traffic
+	## too) with checks. At 100% only the new version has traffic.
+	needs_override : Plan -> Bool
+	needs_override = |p| p.percent < 100 and !p.first and !p.smoke.is_empty()
+
+	## A Worker name that a Structured Header key (RFC 8941) can hold: lower case letters, digits, `_` `-` `.`, the first a letter.
+	worker_ok : Str -> Bool
+	worker_ok = |name| {
+		bytes = name.to_utf8()
+		first_ok = match bytes.first() {
+			Ok(b) => b >= 97 and b <= 122
+			Err(_) => Bool.False
+		}
+		first_ok and bytes.all(|b| (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46)
+	}
+
+	## The Worker name from the text of the wrangler config (`wrangler.toml`): `name`, and for an env `[env.<env>].name`,
+	## else `<name>-<env>` (the rule of wrangler).
+	worker_name : { wrangler : Str, env : Str } -> Try(Str, [NoName])
+	worker_name = |w| {
+		doc = match Toml.parse(w.wrangler) {
+			Ok(d) => d
+			Err(_) => return Err(NoName)
+		}
+		top = match doc.get(["name"]) {
+			Ok(String(n)) => n
+			_ => return Err(NoName)
+		}
+		if w.env == "" {
+			Ok(top)
+		} else {
+			match doc.get(["env", w.env, "name"]) {
+				Ok(String(n)) => Ok(n)
+				_ => Ok("${top}-${w.env}")
+			}
+		}
+	}
+
+	## The value of the `Cloudflare-Workers-Version-Overrides` header: a Dictionary Structured Header, `<worker>="<version id>"`.
+	override_header : { worker : Str, version : Str } -> Str
+	override_header = |o| "${o.worker}=\"${o.version}\""
+
+	## Whether a file of the app dirs is an input of the build that the age check reads: sources (`.roc`), the objects of a
+	## path platform (`.a`, `.o`, `.obj`), and `talon.toml` (its scripts make the build). The outputs (`app.wasm`, `worker.js`)
+	## and the settings of the deploy (`wrangler.toml`, `roc-cfw.toml`) are not inputs.
+	is_input : Str -> Bool
+	is_input = |name| name == "talon.toml" or name.ends_with(".roc") or name.ends_with(".a") or name.ends_with(".o") or name.ends_with(".obj")
+
+	## The files that a source embeds with `import "<file>" as name : <type>`. The path is from the directory `dir` of the source.
+	embedded : { text : Str, dir : Str } -> List(Str)
+	embedded = |e| e.text.split_on("\n").keep_oks(
+		|line| {
+			t = line.trim()
+			if t.starts_with("import \"") {
+				rest = t.drop_prefix("import \"")
+				match rest.split_first("\"") {
+					Ok({ before, after: _ }) => if before.starts_with("/") Ok(before) else Ok("${e.dir}/${before}")
+					Err(_) => Err({})
+				}
+			} else {
+				Err({})
+			}
+		},
+	)
 
 	## A percent with no `.0` for a whole number.
 	percent_text : Dec -> Str
@@ -422,6 +544,11 @@ Deploy :: [].{
 	plan_lines : Plan, Str -> List(Str)
 	plan_lines = |p, msg| {
 		traffic = if p.percent >= 100 or p.first "new version 100%" else "new version ${p.percent.to_str()}%, live version ${(100 - p.percent).to_str()}%"
+		target = if Deploy.needs_override(p) {
+			["target:     the new version: each check sends Cloudflare-Workers-Version-Overrides: ${if p.worker == "" "<name from the wrangler config>" else p.worker}=\"<new version id>\""]
+		} else {
+			[]
+		}
 		migrations = if p.migrate.is_empty() "none" else "${Str.join_with(p.migrate, ", ")} (pending list and apply after the upload; forward-only)"
 		smoke = if p.smoke.is_empty() {
 			["smoke:      none"]
@@ -443,6 +570,7 @@ Deploy :: [].{
 			"traffic:    ${traffic}",
 			"migrations: ${migrations}",
 		]
+			.concat(target)
 			.concat(smoke)
 			.concat([
 				"tries:      3, ${p.wait.to_str()} s apart (the first after ${p.wait.to_str()} s), HTTP time limit ${p.timeout.to_str()} s",
@@ -468,6 +596,7 @@ Flags : {
 	env : Str,
 	message : Str,
 	url : Str,
+	worker : Str,
 	percent : [Unset, Set(U64)],
 	wait : [Unset, Set(U64)],
 	timeout : [Unset, Set(U64)],
@@ -482,6 +611,7 @@ Flags : {
 ## the env table of `--env`.
 FileSettings : {
 	url : Str,
+	worker : Str,
 	url_env : Bool,
 	migrate : List(Str),
 	percent : [Unset, Set(U64)],
@@ -501,6 +631,7 @@ Plan : {
 	percent : U64,
 	migrate : List(Str),
 	url : Str,
+	worker : Str,
 	smoke : List(Smoke),
 	wait : U64,
 	timeout : U64,
@@ -513,7 +644,7 @@ version_label : Str
 version_label = "Worker Version ID:"
 
 value_flags : List(Str)
-value_flags = ["--wasm", "--config", "--env", "--message", "--url", "--percent", "--wait", "--timeout", "--migrate", "--smoke", "--smoke-same"]
+value_flags = ["--wasm", "--config", "--env", "--message", "--url", "--worker", "--percent", "--wait", "--timeout", "--migrate", "--smoke", "--smoke-same"]
 
 no_flags : Flags
 no_flags = {
@@ -522,6 +653,7 @@ no_flags = {
 	env: "",
 	message: "",
 	url: "",
+	worker: "",
 	percent: Unset,
 	wait: Unset,
 	timeout: Unset,
@@ -533,7 +665,7 @@ no_flags = {
 }
 
 no_file : FileSettings
-no_file = { url: "", url_env: Bool.False, migrate: [], percent: Unset, rollback: Unset, wait: Unset, timeout: Unset, smoke: [], given: [] }
+no_file = { url: "", worker: "", url_env: Bool.False, migrate: [], percent: Unset, rollback: Unset, wait: Unset, timeout: Unset, smoke: [], given: [] }
 
 set_value : Flags, Str, Str -> Try(Flags, Str)
 set_value = |f, flag, value| match flag {
@@ -542,6 +674,7 @@ set_value = |f, flag, value| match flag {
 	"--env" => Ok({ ..f, env: value })
 	"--message" => Ok({ ..f, message: value })
 	"--url" => Ok({ ..f, url: value })
+	"--worker" => Ok({ ..f, worker: value })
 	"--migrate" => Ok({ ..f, migrate: f.migrate.append(value) })
 	"--percent" => match U64.from_str(value) {
 		Ok(n) => Ok({ ..f, percent: Set(n) })
@@ -571,6 +704,7 @@ settings_of = |table, prefix| {
 		$s = match (key, value) {
 			("env", _) => $s
 			("url", String(u)) => { ..$s, url: u }
+			("worker", String(w)) => { ..$s, worker: w }
 			("migrate", Array(items)) => {
 				names = items.keep_oks(
 					|v| match v {
@@ -594,7 +728,7 @@ settings_of = |table, prefix| {
 				}
 				{ ..$s, smoke: $checks }
 			}
-			("url", _) | ("migrate", _) | ("percent", _) | ("rollback", _) | ("wait", _) | ("timeout", _) | ("smoke", _) => return Err("roc-cfw.toml: ${prefix}.${key} has the wrong type (docs/deploy.md)")
+			("url", _) | ("worker", _) | ("migrate", _) | ("percent", _) | ("rollback", _) | ("wait", _) | ("timeout", _) | ("smoke", _) => return Err("roc-cfw.toml: ${prefix}.${key} has the wrong type (docs/deploy.md)")
 			_ => return Err("roc-cfw.toml: unknown key ${prefix}.${key}")
 		}
 		if key != "env" {
@@ -610,6 +744,7 @@ overlay = |base, over| {
 	given = |key| over.given.contains(key)
 	{
 		url: if given("url") over.url else base.url,
+		worker: if given("worker") over.worker else base.worker,
 		url_env: given("url"),
 		migrate: if given("migrate") over.migrate else base.migrate,
 		percent: if given("percent") over.percent else base.percent,

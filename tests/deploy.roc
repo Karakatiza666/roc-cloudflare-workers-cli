@@ -418,3 +418,155 @@ expect {
 
 # The percent text: a whole number with no decimals.
 expect Deploy.percent_text(90) == "90" and Deploy.percent_text(10.5) == "10.5" and Deploy.percent_text(100.0) == "100"
+
+# ---- 0.0.4 ----
+
+# After a failed `versions deploy`: the status read says what the Worker serves.
+status_json = |pairs| {
+	items = Str.join_with(pairs.map(|(id, pct)| "{\"version_id\":\"${id}\",\"percentage\":${pct}}"), ",")
+	"{\"id\":\"d\",\"versions\":[${items}]}"
+}
+
+# The new version has all the traffic, or a part of it: Live (the deploy worked, go on to the smoke checks).
+expect {
+	full = Deploy.deploy_state({ code: 0, out: status_json([("v-new", "100")]), new: "v-new", old: "v-old" })
+	part = Deploy.deploy_state({ code: 0, out: status_json([("v-old", "90"), ("v-new", "10")]), new: "v-new", old: "v-old" })
+	first = Deploy.deploy_state({ code: 0, out: status_json([("v-new", "100")]), new: "v-new", old: "" })
+	full == Live([("v-new", "100")]) and part == Live([("v-old", "90"), ("v-new", "10")]) and first == Live([("v-new", "100")])
+}
+
+# Only the old version has traffic (the new one has none, or is not listed): Unchanged.
+expect {
+	only_old = Deploy.deploy_state({ code: 0, out: status_json([("v-old", "100")]), new: "v-new", old: "v-old" })
+	zero = Deploy.deploy_state({ code: 0, out: status_json([("v-old", "100"), ("v-new", "0")]), new: "v-new", old: "v-old" })
+	only_old == Unchanged and zero == Unchanged
+}
+
+# Anything else is Unknown, and the reason says what was seen: a status that fails, text that is not JSON, a third version,
+# and, with --first (no old version), no version at all.
+expect {
+	failed = Deploy.deploy_state({ code: 1, out: "", new: "v-new", old: "v-old" })
+	garbage = Deploy.deploy_state({ code: 0, out: "no json here", new: "v-new", old: "v-old" })
+	third = Deploy.deploy_state({ code: 0, out: status_json([("v-x", "100")]), new: "v-new", old: "v-old" })
+	nothing = Deploy.deploy_state({ code: 0, out: status_json([]), new: "v-new", old: "" })
+	is_unknown = |s| match s {
+		Unknown(_) => Bool.True
+		_ => Bool.False
+	}
+	why = match third {
+		Unknown(w) => w.contains("v-x")
+		_ => Bool.False
+	}
+	is_unknown(failed) and is_unknown(garbage) and is_unknown(third) and is_unknown(nothing) and why
+}
+
+# The two messages. Unchanged: nothing changed, the uploaded version is named. Unknown: the exact status command (with --env and
+# --config), both version ids, and what each answer means.
+expect {
+	match plan_of("", ["--env", "staging", "--config", "w.toml"]) {
+		Ok(p) => {
+			same = Deploy.unchanged_message(p, { new: "v-new", old: "v-old", code: 7 })
+			unknown = Deploy.unknown_message(p, { new: "v-new", old: "v-old", code: 7, why: "the status read failed" })
+			same.contains("exited with 7") and same.contains("only v-old") and same.contains("Nothing changed") and same.contains("v-new is uploaded")
+				and unknown.contains("wrangler deployments status --json --env staging --config w.toml") and unknown.contains("v-new") and unknown.contains("v-old")
+					and unknown.contains("the status read failed") and unknown.contains("wrangler rollback v-old")
+		}
+		Err(_) => Bool.False
+	}
+}
+
+# The Worker name for a version override: the name of the wrangler config, `<name>-<env>` for an env with no name of its own.
+expect {
+	cfg = "name = \"shop\"\nmain = \"worker.js\"\n\n[env.staging]\nvars = { A = \"1\" }\n\n[env.prod]\nname = \"shop-live\"\n"
+	plain = Deploy.worker_name({ wrangler: cfg, env: "" }) == Ok("shop")
+	derived = Deploy.worker_name({ wrangler: cfg, env: "staging" }) == Ok("shop-staging")
+	own = Deploy.worker_name({ wrangler: cfg, env: "prod" }) == Ok("shop-live")
+	missing_env = Deploy.worker_name({ wrangler: cfg, env: "dev" }) == Ok("shop-dev")
+	no_name = Deploy.worker_name({ wrangler: "main = \"worker.js\"\n", env: "" }) == Err(NoName)
+	bad = Deploy.worker_name({ wrangler: "name = \n", env: "" }) == Err(NoName)
+	plain and derived and own and missing_env and no_name and bad
+}
+
+# A name that a header key can hold (RFC 8941: lower case letters, digits, `_` `-` `.` `*`, first a letter or `*`).
+expect {
+	Deploy.worker_ok("shop-app") and Deploy.worker_ok("a1_b.c") and !Deploy.worker_ok("Shop") and !Deploy.worker_ok("") and !Deploy.worker_ok("a b") and !Deploy.worker_ok("a\"b") and !Deploy.worker_ok("-a")
+}
+
+# The header value: a dictionary member, the version id in double quotes.
+expect Deploy.override_header({ worker: "shop", version: "7f3e-11" }) == "shop=\"7f3e-11\""
+
+# worker: the flag, the key of [deploy], an env table replaces it. A name that is not valid is an error.
+expect {
+	flag = match plan_of("", ["--worker", "shop"]) {
+		Ok(p) => p.worker == "shop"
+		Err(_) => Bool.False
+	}
+	file = match plan_of("[deploy]\nworker = \"shop\"\n", []) {
+		Ok(p) => p.worker == "shop"
+		Err(_) => Bool.False
+	}
+	wins = match plan_of("[deploy]\nworker = \"shop\"\n", ["--worker", "other"]) {
+		Ok(p) => p.worker == "other"
+		Err(_) => Bool.False
+	}
+	env = match plan_of("[deploy]\nworker = \"shop\"\n\n[deploy.env.staging]\nworker = \"shop-stg\"\n", ["--env", "staging"]) {
+		Ok(p) => p.worker == "shop-stg"
+		Err(_) => Bool.False
+	}
+	default = match plan_of("", []) {
+		Ok(p) => p.worker == ""
+		Err(_) => Bool.False
+	}
+	flag and file and wins and env and default and err_text(plan_of("", ["--worker", "Shop App"])).contains("not a valid Worker name") and is_err(file_text("[deploy]\nworker = 1\n"))
+}
+
+# A smoke check needs the override only for a gradual deploy (percent below 100) with checks.
+expect {
+	toml = "[deploy]\nurl = \"https://a.dev\"\n\n[[deploy.smoke]]\npath = \"/\"\n"
+	gradual = match plan_of(toml, ["--percent", "10"]) {
+		Ok(p) => Deploy.needs_override(p)
+		Err(_) => Bool.False
+	}
+	full = match plan_of(toml, []) {
+		Ok(p) => !Deploy.needs_override(p)
+		Err(_) => Bool.False
+	}
+	hundred = match plan_of(toml, ["--percent", "100"]) {
+		Ok(p) => !Deploy.needs_override(p)
+		Err(_) => Bool.False
+	}
+	no_checks = match plan_of("", ["--percent", "10"]) {
+		Ok(p) => !Deploy.needs_override(p)
+		Err(_) => Bool.False
+	}
+	gradual and full and hundred and no_checks
+}
+
+# The dry-run plan names the header and the Worker when the checks need an override. At 100% it has no such line.
+expect {
+	toml = "[deploy]\nurl = \"https://a.dev\"\nworker = \"shop\"\n\n[[deploy.smoke]]\npath = \"/\"\n"
+	gradual = match plan_of(toml, ["--percent", "10"]) {
+		Ok(p) => Deploy.plan_lines(p, "m").any(|l| l.contains("Cloudflare-Workers-Version-Overrides") and l.contains("shop=\""))
+		Err(_) => Bool.False
+	}
+	full = match plan_of(toml, []) {
+		Ok(p) => !Deploy.plan_lines(p, "m").any(|l| l.contains("Cloudflare-Workers-Version-Overrides"))
+		Err(_) => Bool.False
+	}
+	gradual and full
+}
+
+# The inputs of the age check: sources, platform objects and talon.toml count. The outputs and the deploy settings do not.
+expect {
+	counts = ["main.roc", "Lib.roc", "talon.toml", "libhost.a", "host.o", "host.obj"].all(Deploy.is_input)
+	skipped = ["worker.js", "wrangler.toml", "wrangler.jsonc", "roc-cfw.toml", "app.wasm", "README.md", "package.json", ".gitignore"].all(|n| !Deploy.is_input(n))
+	counts and skipped
+}
+
+# Files that a source embeds with `import "<file>" as name : Str`: the path is from the directory of the source.
+expect {
+	text = "import pf.Worker\nimport \"data/schema.json\" as schema : Str\n  import \"../blob.bin\" as blob : List(U8)\n# import \"commented.txt\" as c : Str\nimport lib.Other\n"
+	Deploy.embedded({ text, dir: "app/lib" }) == ["app/lib/data/schema.json", "app/lib/../blob.bin"]
+		and Deploy.embedded({ text: "import \"/abs/x.txt\" as x : Str\n", dir: "d" }) == ["/abs/x.txt"]
+			and Deploy.embedded({ text: "import pf.Worker\n", dir: "d" }) == []
+}

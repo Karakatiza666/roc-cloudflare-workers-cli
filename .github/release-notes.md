@@ -13,6 +13,16 @@
 
 The first command builds `roc-cfw` and writes the `[tools]` entry in `talon.toml`. The entry holds the URL of this bundle, so each project pins its own version.
 
+## Changes in 0.0.4: deploy
+
+| Change | Before (0.0.3) | Now |
+| --- | --- | --- |
+| A failed `wrangler versions deploy` | Exit 1 and a text: check the state yourself | roc-cfw reads `deployments status` (3 reads, `wait` seconds apart). The new version has traffic: the smoke checks and the rollback run as usual. Only the old version: exit 1, nothing changed. State not found: exit 1 with the exact status command and both version ids. |
+| `--percent` below 100 | A smoke check could reach the old version | Each check sends `Cloudflare-Workers-Version-Overrides: <worker>="<new version id>"`. The Worker name: `--worker`, `worker` in `[deploy]`, or `name` of `wrangler.toml`. |
+| Age check of `app.wasm` | Only `.roc` files of the app directory | The `.roc` files of the app and of its path packages, platform objects (`.a`, `.o`, `.obj`), files that a source embeds with `import "<file>"`, and `talon.toml`. |
+
+Config compatibility: each `roc-cfw.toml` of 0.0.3 is valid (one new optional key, `worker`). Two changes of behavior: `--percent` below 100 with smoke checks now needs a Worker name (exit 2 when none is found: set `worker`, or give `--worker`), and the age check can name more files (for example `talon.toml`, an embedded file, a path package).
+
 ## Changes in 0.0.3: deploy
 
 | Change | Before (0.0.2) | Now |

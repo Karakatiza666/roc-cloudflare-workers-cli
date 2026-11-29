@@ -9,6 +9,13 @@
 #   WR_ROLLBACK_CODE  the exit code of `rollback` (default 0)
 #   WR_APPLY          `d1 migrations apply`: "no" = the person answered no (nothing applied, exit 0, as wrangler 4);
 #                     "fail" = the first migration applies, the second fails (exit 1)
+#   WR_DEPLOY_CODE   the exit code of `versions deploy` (default 0)
+#   WR_DEPLOY_APPLIES "no": `versions deploy` changes nothing (a deploy that failed before it applied). Default: it applies, also
+#                     when it exits non-zero (a deploy that applied and then failed to answer).
+#   WR_STATUS_LAG     n: the first n `deployments status` calls after `versions deploy` still show the state before it
+#   WR_STATUS_AFTER   "fail": `deployments status` exits 1 after a `versions deploy` call
+# `versions deploy` with a percent below 100 sets $WR_STATE/live to "split": the fake server then gives the old version unless
+# the request has the header Cloudflare-Workers-Version-Overrides for the new version.
 # `d1 migrations apply` acts as wrangler 4: when it can read an answer on stdin (a terminal), "y" applies and another
 # answer applies nothing (exit 0). With no stdin (non-interactive), it applies (the fallback value yes).
 echo "$*" >> "${WR_LOG:?}"
@@ -19,6 +26,16 @@ table() { # the pending migrations as a cli-table3 table
 }
 case "$1 $2" in
   "deployments status")
+    if [ -f "$WR_STATE/attempted" ]; then
+      [ "${WR_STATUS_AFTER:-}" = fail ] && { echo "X [ERROR] A request to the Cloudflare API failed." >&2; exit 1; }
+      lag=$(cat "$WR_STATE/lag" 2>/dev/null || echo 0)
+      if [ "$lag" -lt "${WR_STATUS_LAG:-0}" ]; then echo $((lag + 1)) > "$WR_STATE/lag"
+      elif [ -f "$WR_STATE/deployed" ]; then
+        printf '{\n  "id": "dep-3",\n  "versions": [\n'
+        while read -r id pct; do printf '    { "version_id": "%s", "percentage": %s },\n' "$id" "$pct"; done < "$WR_STATE/deployed" | sed '$ s/,$//'
+        printf '  ]\n}\n'; exit 0
+      fi
+    fi
     if [ -z "${WR_LIVE-v-old}" ]; then echo "X [ERROR] The Worker app has no deployments." >&2; exit 1; fi
     if [ -n "${WR_SPLIT:-}" ]; then
       printf '{\n  "id": "dep-2",\n  "versions": [\n    { "version_id": "v-a", "percentage": 10 },\n    { "version_id": "%s", "percentage": 90 }\n  ]\n}\n' "${WR_LIVE-v-old}"
@@ -27,6 +44,7 @@ case "$1 $2" in
     fi
     ;;
   "versions upload")
+    rm -f "$WR_STATE/attempted" "$WR_STATE/deployed" "$WR_STATE/lag"
     echo "Total Upload: 120.00 KiB / gzip: 40.00 KiB"
     echo "Uploaded app (1.00 sec)"
     [ "${WR_NEW:-v-new}" = none ] || echo "Worker Version ID: ${WR_NEW:-v-new}"
@@ -34,10 +52,20 @@ case "$1 $2" in
     exit "${WR_UPLOAD_CODE:-0}"
     ;;
   "versions deploy")
-    echo new > "$WR_STATE/live"; echo "Deployed app version $3"
+    : > "$WR_STATE/attempted"
+    if [ "${WR_DEPLOY_APPLIES:-}" != no ]; then
+      : > "$WR_STATE/deployed"; split=
+      for spec in "$3" "$4"; do
+        case "$spec" in *@*%) id=${spec%@*}; pct=${spec##*@}; pct=${pct%\%}
+          echo "$id $pct" >> "$WR_STATE/deployed"; [ "$pct" -lt 100 ] && split=1 ;; esac
+      done
+      if [ -n "$split" ]; then echo split > "$WR_STATE/live"; else echo new > "$WR_STATE/live"; fi
+    fi
+    [ "${WR_DEPLOY_CODE:-0}" = 0 ] && echo "Deployed app version $3" || echo "X [ERROR] deploy failed" >&2
+    exit "${WR_DEPLOY_CODE:-0}"
     ;;
   "rollback "*)
-    [ "${WR_ROLLBACK_CODE:-0}" = 0 ] && echo old > "$WR_STATE/live"
+    [ "${WR_ROLLBACK_CODE:-0}" = 0 ] && { echo old > "$WR_STATE/live"; rm -f "$WR_STATE/deployed" "$WR_STATE/attempted"; }
     echo "Rolled back to $2"; exit "${WR_ROLLBACK_CODE:-0}"
     ;;
   "d1 migrations")

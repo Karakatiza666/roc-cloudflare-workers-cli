@@ -13,7 +13,7 @@ Args :: [].{
 
 	## The version of this `roc-cfw` (the release tag). The default message of `deploy` has it.
 	version : Str
-	version = "0.0.3"
+	version = "0.0.4"
 
 	## The arguments after `node .roc-cfw/cli.mjs sync`. `file` is the app file of `roc-cfw` (`--file`, else `main.roc`).
 	## `cli.mjs sync` reads the app source with `--file` to warn of a handler that `Worker.new` does not list.
@@ -47,7 +47,7 @@ Args :: [].{
 		\\  roc-cfw init [--file main.roc] [--js <dir>] [--name <name>]
 		\\      Writes the template of the platform: the app body in main.roc, wrangler.toml, [scripts] in talon.toml, .gitignore.
 		\\  roc-cfw deploy [--file main.roc] [--js <dir>] [--wasm app.wasm] [--config <file>] [--env <name>] [--message <text>]
-		\\                 [--percent <1-100>] [--migrate <D1 binding>]... [--url <base>] [--smoke <path>[=<status>]]...
+		\\                 [--percent <1-100>] [--worker <name>] [--migrate <D1 binding>]... [--url <base>] [--smoke <path>[=<status>]]...
 		\\                 [--smoke-same <path>[=<status>]]... [--wait <seconds>] [--timeout <seconds>] [--no-rollback]
 		\\                 [--first] [--dry-run]
 		\\      Preflight (wasm age, sync --check), record the live version, versions upload, D1 migrations (forward-only),

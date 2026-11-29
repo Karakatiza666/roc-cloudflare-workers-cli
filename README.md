@@ -127,13 +127,13 @@ The merge of `talon.toml` takes each key of the `[scripts]` table of the templat
 
 | Step | Command | On a failure |
 | --- | --- | --- |
-| 1 Preflight | `app.wasm` is there and is not older than a `.roc` file of the app directory (not with `--wasm`); `shim`; `node .roc-cfw/cli.mjs sync --check` | Stop. No `wrangler` command ran. |
+| 1 Preflight | `app.wasm` is there and is not older than an input of the build: the `.roc` files of the app and of its path packages, platform objects, files that a source embeds, `talon.toml` (not with `--wasm`; `docs/deploy.md`, "The age check"); `shim`; `node .roc-cfw/cli.mjs sync --check` | Stop. No `wrangler` command ran. |
 | 2 Live version | `wrangler deployments status --json`. The id and the rollback command are printed. Two live versions (a gradual deploy in progress) stop the deploy. `--first`: there must be no live version. | Exit 1, nothing changed |
 | 3 Before reads | `GET` of each same-body check (3 tries) | Exit 1, nothing changed |
 | 4 Upload | `wrangler versions upload --message <m>`: the new version id. It has no traffic. | Exit 1, nothing changed |
 | 5 Migrations (opt-in) | `wrangler d1 migrations list <binding> --remote`, the pending list with "forward-only", `apply`, then `list` again: no migration may stay pending | Exit 1, the live version did not change |
-| 6 Deploy | `wrangler versions deploy <new>@100% --message <m> --yes` (or `<new>@p% <old>@(100-p)%` with `--percent`) | Exit 1, with the rollback command |
-| 7 Smoke checks | `GET <url><path>`, the status, and the body for a same-body check (3 tries, `--timeout` for each request) | Step 8 |
+| 6 Deploy | `wrangler versions deploy <new>@100% --message <m> --yes` (or `<new>@p% <old>@(100-p)%` with `--percent`) | roc-cfw reads the status 3 times: the new version has traffic, go on; only the old one, exit 1, nothing changed; not found, exit 1 with the status command and both versions |
+| 7 Smoke checks | `GET <url><path>`, the status, and the body for a same-body check (3 tries, `--timeout` for each request). With `--percent` below 100, each request has `Cloudflare-Workers-Version-Overrides: <worker>="<new version id>"` (`--worker`, `worker`, or the name of `wrangler.toml`). | Step 8 |
 | 8 Rollback | `wrangler rollback <old> --message "roc-cfw: smoke check failed" --yes` (not with `--no-rollback` or `--first`) | Exit 3 when it passed, exit 4 when not |
 
 `--dry-run` runs step 1, prints the plan, and runs `wrangler deploy --dry-run` only. `--env <name>` and `--config <file>` go to each `wrangler` command. No `wrangler` command gets a terminal on stdin, so wrangler asks no question. The default message is `roc-cfw <version> <git commit>` (`-dirty` when the tree has changes).
@@ -178,7 +178,7 @@ deploy = ["@check", "roc-cfw deploy"]
 | Layer | Files | Checks |
 | --- | --- | --- |
 | unit | `tests/*.roc`, run with `roc check`, `roc fmt --check`, `roc test` | The pure decisions of `lib/`: the command line, the platform entry and alias, the `tln path` arguments and output, the cache path, the api check, the stamp rule, the 4 template merges, the `deploy` settings, wrangler arguments, outputs and smoke results |
-| e2e | `fixtures/`: a fake platform package (`js/cfw.json`, a stub `cli.mjs`, a template), an app with a release URL, a fake `roc`, a fake `tln`, a fake `wrangler` and a fake Worker on 127.0.0.1 (`fixtures/deploy/`) | The built `roc-cfw`: copy, stamp, arguments, exit code, unknown api, `tln path` and the fallbacks, `--file`, `--js`, `init` and the `talon.toml` merge, `deploy` (success, preflight failures with no wrangler call, migrations (applied with no prompt, verified, not applied, failed, none pending, schema line), smoke failure with and with no rollback, dry run, same-body mismatch and `ignore`, `--env` and env tables, `--first`, a split live deployment, `--timeout`, before-read tries, bad settings). No test reaches Cloudflare. |
+| e2e | `fixtures/`: a fake platform package (`js/cfw.json`, a stub `cli.mjs`, a template), an app with a release URL, a fake `roc`, a fake `tln`, a fake `wrangler` and a fake Worker on 127.0.0.1 (`fixtures/deploy/`) | The built `roc-cfw`: copy, stamp, arguments, exit code, unknown api, `tln path` and the fallbacks, `--file`, `--js`, `init` and the `talon.toml` merge, `deploy` (success, preflight failures with no wrangler call, the age check inputs, a failed `versions deploy` (applied, not applied, late status, unreadable status), the override header at 10% and 100%, migrations (applied with no prompt, verified, not applied, failed, none pending, schema line), smoke failure with and with no rollback, dry run, same-body mismatch and `ignore`, `--env` and env tables, `--first`, a split live deployment, `--timeout`, before-read tries, bad settings). No test reaches Cloudflare. |
 | platform | `scripts/test_platform.sh [<platform repo dir>]` | The real JS of the platform repository, with no release and no deploy (see below) |
 
 Use the pinned compiler (the nightly in `.roc-version`). `scripts/get-roc.sh` finds it, in this order:

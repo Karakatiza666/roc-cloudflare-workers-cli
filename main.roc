@@ -367,10 +367,11 @@ deploy! = |opts| {
 		Ok(s) => s
 		Err(message) => return die!(2, message)
 	}
-	p = match Deploy.plan(settings, given) {
+	plan0 = match Deploy.plan(settings, given) {
 		Ok(x) => x
 		Err(message) => return die!(2, message)
 	}
+	p = { ..plan0, worker: worker_of!(plan0)? }
 
 	# 1. Preflight: local only.
 	if !exists!(p.wasm) {
@@ -383,7 +384,7 @@ deploy! = |opts| {
 			Ok(t) => t.to_nanos_since_epoch()
 			Err(_) => return die!(1, "cannot read the time of ${p.wasm}")
 		}
-		match Deploy.stale(wasm_time, roc_files!(Platform.dir_of_file(opts.file))) {
+		match Deploy.stale(wasm_time, input_files!(opts.file)) {
 			Ok(_) => {}
 			Err(source) => return die!(1, "${p.wasm} is older than ${source}: build it again (tln run check). Nothing changed.")
 		}
@@ -506,26 +507,44 @@ deploy! = |opts| {
 
 	# 6. Deploy.
 	dep = wrangler!(Deploy.deploy_args(p, { new, old, message }), Inherit)?
+	var $split = Deploy.needs_override(p) and old != ""
 	if dep.code != 0 {
-		note!("rollback command: ${rollback_line}")
-		if schema != "" {
-			note!("schema: ${schema}")
+		# The state is not known: the command can fail after it applied. Read the status (3 reads) and act on it.
+		note!("wrangler versions deploy exited with ${dep.code.to_str()}: reading the status to find out what the Worker serves")
+		match settle!(p, new, old)? {
+			Live(shown) => {
+				note!("the status read shows ${Str.join_with(shown.map(|(id, pct)| "${id} ${pct}%"), ", ")}: the new version has traffic, so the deploy worked. Going on with the smoke checks.")
+				$split = shown.len() > 1
+			}
+			Unchanged => {
+				if schema != "" {
+					note!("schema: ${schema}")
+				}
+				return die!(1, Deploy.unchanged_message(p, { new, old, code: dep.code }))
+			}
+			Unknown(why) => {
+				note!("rollback command: ${rollback_line}")
+				if schema != "" {
+					note!("schema: ${schema}")
+				}
+				return die!(1, Deploy.unknown_message(p, { new, old, code: dep.code, why }))
+			}
 		}
-		return die!(1, "wrangler versions deploy exited with ${dep.code.to_str()}. Check the live version with wrangler deployments status.")
 	}
+	headers = if $split [("Cloudflare-Workers-Version-Overrides", Deploy.override_header({ worker: p.worker, version: new }))] else []
 
 	# 7. Smoke checks.
 	if p.smoke.is_empty() {
 		note!("no smoke checks (--smoke, or [[deploy.smoke]] in roc-cfw.toml)")
-	} else if p.percent < 100 and old != "" {
-		note!("percent ${p.percent.to_str()}: a smoke check can reach the old or the new version")
+	} else if !headers.is_empty() {
+		note!("a gradual deploy: each smoke check sends Cloudflare-Workers-Version-Overrides: ${Deploy.override_header({ worker: p.worker, version: new })}, so it reaches the new version")
 	}
 	var $failed = []
 	if !p.smoke.is_empty() {
 		_ = Sleep.millis!(p.wait * 1000)
 	}
 	for (check, before) in p.smoke.map2($befores, |c, b| (c, b)) {
-		match smoke_one!(p, check, before) {
+		match smoke_one!(p, check, before, headers) {
 			Pass => {
 				_ = Stdout.line!("smoke ok   GET ${check.path}")
 			}
@@ -588,7 +607,7 @@ before_read! = |p, check| {
 		if $tries > 0 {
 			_ = Sleep.millis!(p.wait * 1000)
 		}
-		match get!(Deploy.url_of(p.url, check.path), p.timeout) {
+		match get!(Deploy.url_of(p.url, check.path), p.timeout, []) {
 			Got(r) if r.status == check.status => return Ok(r.body)
 			Got(r) => {
 				$why = "GET ${check.path} gave status ${r.status.to_str()}, not ${check.status.to_str()}: the same-body check needs a good answer to compare"
@@ -603,24 +622,25 @@ before_read! = |p, check| {
 }
 
 ## One smoke check: up to 3 tries, `wait` seconds apart. The first pass wins.
-smoke_one! : _, { path : Str, status : U16, same : Bool, ignore : List(Str) }, [None, Some(List(U8))] => [Pass, Fail(Str)]
-smoke_one! = |p, check, before| {
+smoke_one! : _, { path : Str, status : U16, same : Bool, ignore : List(Str) }, [None, Some(List(U8))], List((Str, Str)) => [Pass, Fail(Str)]
+smoke_one! = |p, check, before, headers| {
 	var $result = Fail("no try")
 	var $tries = 0
 	while $tries < 3 {
 		if $tries > 0 {
 			_ = Sleep.millis!(p.wait * 1000)
 		}
-		$result = Deploy.judge({ smoke: check, before, got: get!(Deploy.url_of(p.url, check.path), p.timeout) })
+		$result = Deploy.judge({ smoke: check, before, got: get!(Deploy.url_of(p.url, check.path), p.timeout, headers) })
 		$tries = if $result == Pass 3 else $tries + 1
 	}
 	$result
 }
 
-## A GET with a time limit (`--timeout`, seconds).
-get! : Str, U64 => [Failed(Str), Got({ status : U16, body : List(U8) })]
-get! = |url, timeout| {
-	request = Request.from_method(GET).with_uri(url).with_timeout(TimeoutMilliseconds(timeout * 1000))
+## A GET with a time limit (`--timeout`, seconds) and the headers that are given (name, value).
+get! : Str, U64, List((Str, Str)) => [Failed(Str), Got({ status : U16, body : List(U8) })]
+get! = |url, timeout, headers| {
+	base = Request.from_method(GET).with_uri(url).with_timeout(TimeoutMilliseconds(timeout * 1000))
+	request = headers.fold(base, |r, (name, value)| r.add_header(name, value))
 	match Http.send!(request, {}) {
 		Ok(response) => Got({ status: response.status(), body: response.body() })
 		Err(InvalidUrl(_)) => Failed("the URL ${url} is not valid")
@@ -675,10 +695,45 @@ capture! = |program, args| match command(program, args).stdin(Null).stdout(Captu
 	_ => Err(Failed)
 }
 
-## The `.roc` files under a directory with their times, for the age check of the wasm. `Deploy.skip_dir` names the
-## directories that it does not enter.
-roc_files! : Str => List((Str, I128))
-roc_files! = |dir| {
+## The inputs of the build with their times, for the age check of the wasm (docs/deploy.md, "The age check"):
+## the files of the app dir and of each path entry of the header that `Deploy.is_input` names, and the files that these
+## `.roc` files embed with `import "<file>"`.
+input_files! : Str => List((Str, I128))
+input_files! = |app_file| {
+	app_dir = Platform.dir_of_file(app_file)
+	roots = match Path.read_utf8!(Path.utf8(app_file)) {
+		Ok(text) => [app_dir].concat(Platform.path_dirs({ text, app_dir }) ?? [])
+		Err(_) => [app_dir]
+	}
+	var $found = []
+	for root in roots {
+		$found = $found.concat(walk_inputs!(root, 0))
+	}
+	var $embedded = []
+	for (path, _) in $found {
+		if path.ends_with(".roc") {
+			match Path.read_utf8!(Path.utf8(path)) {
+				Ok(text) => {
+					for file in Deploy.embedded({ text, dir: Platform.dir_of_file(path) }) {
+						match Path.time_modified!(Path.utf8(file)) {
+							Ok(t) => {
+								$embedded = $embedded.append((file, t.to_nanos_since_epoch()))
+							}
+							Err(_) => {}
+						}
+					}
+				}
+				Err(_) => {}
+			}
+		}
+	}
+	$found.concat($embedded)
+}
+
+## The input files under a directory, down to 8 levels (a path entry can name a directory with a big tree).
+## `Deploy.skip_dir` names the directories that it does not enter.
+walk_inputs! : Str, U64 => List((Str, I128))
+walk_inputs! = |dir, depth| {
 	entries = match Path.list!(Path.utf8(dir)) {
 		Ok(list) => list
 		Err(_) => []
@@ -691,10 +746,10 @@ roc_files! = |dir| {
 			Err(_) => full
 		}
 		if is_dir!(full) {
-			if !Deploy.skip_dir(name) {
-				$found = $found.concat(roc_files!(full))
+			if !Deploy.skip_dir(name) and depth < 8 {
+				$found = $found.concat(walk_inputs!(full, depth + 1))
 			}
-		} else if name.ends_with(".roc") {
+		} else if Deploy.is_input(name) {
 			match Path.time_modified!(entry) {
 				Ok(t) => {
 					$found = $found.append((full, t.to_nanos_since_epoch()))
@@ -704,4 +759,50 @@ roc_files! = |dir| {
 		}
 	}
 	$found
+}
+
+## The Worker name of the version override. It is needed only for a gradual deploy with smoke checks (`Deploy.needs_override`).
+## Order: `--worker` or `worker` of roc-cfw.toml, else `name` of the wrangler config (`--config`, else `wrangler.toml`).
+## A failure is exit 2, before any wrangler command.
+worker_of! : _ => Try(Str, [Exit(I32)])
+worker_of! = |p| {
+	if !Deploy.needs_override(p) or p.worker != "" {
+		return Ok(p.worker)
+	}
+	path = if p.config == "" "wrangler.toml" else p.config
+	need = "--percent ${p.percent.to_str()} with smoke checks needs the name of the Worker, to send the Cloudflare-Workers-Version-Overrides header (so each check reaches the new version). Set worker = \"<name>\" in [deploy] of roc-cfw.toml, or give --worker <name>."
+	text = match read!(path) {
+		Ok(t) => t
+		Err(_) => return die!(2, "${need} (${path} could not be read)")
+	}
+	name = match Deploy.worker_name({ wrangler: text, env: p.env }) {
+		Ok(n) => n
+		Err(NoName) => return die!(2, "${need} (no name in ${path}; roc-cfw reads only a TOML config)")
+	}
+	if Deploy.worker_ok(name) {
+		note!("the Worker name for the version override: ${name} (from ${path})")
+		Ok(name)
+	} else {
+		die!(2, "${need} (the name ${name} from ${path} is not a valid key for the header: lower case letters, digits, - _ .)")
+	}
+}
+
+## After a failed `versions deploy`: up to 3 reads of `wrangler deployments status --json`, `wait` seconds apart. A read that
+## shows the new version wins at once. Else the last read counts (a late status can show the old version at the first read).
+settle! : _, Str, Str => Try([Live(List((Str, Str))), Unchanged, Unknown(Str)], [Exit(I32)])
+settle! = |p, new, old| {
+	var $state = Unknown("no read")
+	var $i = 0
+	while $i < 3 {
+		if $i > 0 {
+			_ = Sleep.millis!(p.wait * 1000)
+		}
+		r = wrangler!(Deploy.status_args(p), Capture)?
+		$state = Deploy.deploy_state({ code: r.code, out: r.out, new, old })
+		$i = match $state {
+			Live(_) => 3
+			_ => $i + 1
+		}
+	}
+	Ok($state)
 }

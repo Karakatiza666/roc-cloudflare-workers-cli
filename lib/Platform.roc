@@ -51,6 +51,29 @@ Platform :: [].{
 		if args.entry.starts_with("/") dir else if dir == "" args.app_dir else "${args.app_dir}/${dir}"
 	}
 
+	## The directories of the path entries of the header (path packages and a path platform): the build reads their files too.
+	## `app_dir` is the directory of the app file. A URL entry is not here: its hash pins its bytes.
+	path_dirs : { text : Str, app_dir : Str } -> Try(List(Str), [NoHeader, BadHeader, NotApp])
+	path_dirs = |args| {
+		header = match Header.parse(args.text) {
+			Ok(h) => h
+			Err(NoHeader) => return Err(NoHeader)
+			Err(BadHeader(_)) => return Err(BadHeader)
+		}
+		match header.kind() {
+			App => {}
+			_ => return Err(NotApp)
+		}
+		Ok(
+			header.entries().keep_oks(
+				|e| match PackageUrl.parse(e.value) {
+					Err(BadScheme) => Ok(Platform.path_dir({ app_dir: args.app_dir, entry: e.value }))
+					_ => Err({})
+				},
+			),
+		)
+	}
+
 	## The directory of the app file: `a/b/web.roc` gives `a/b`, `web.roc` gives `.`.
 	dir_of_file : Str -> Str
 	dir_of_file = |file| {

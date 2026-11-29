@@ -200,6 +200,7 @@ FAKE
     touch -d 2026-01-01T00:00:00 main.roc; printf '\0asm' > app.wasm
     echo old > "$WR_STATE/live"; echo '{}' > "$WR_STATE/new.json"; rm -f "$WR_LOG"; touch "$WR_LOG"
     printf '0002_add_index.sql\n' > "$WR_STATE/pending"
+    rm -f "$WR_STATE/attempted" "$WR_STATE/deployed" "$WR_STATE/lag" "$WR_STATE/requests.log"
   }
   DPATH="$WORK/wrbin:$PATH"
   # The number of lines of a file (macOS wc pads it with spaces).
@@ -210,8 +211,8 @@ FAKE
   PATH=$DPATH "$CFW" deploy --url "$BASE" --smoke /health --smoke-same /data --wait 0 >out 2>err; code=$?
   [ $code = 0 ] && has out 'STUB args=\["sync","--file","main.roc","--wasm","app.wasm","--check"\]' \
     && [ "$(sed -n 1p "$WR_LOG")" = "deployments status --json" ] \
-    && sed -n 2p "$WR_LOG" | grep -q '^versions upload --message roc-cfw 0\.0\.3' \
-    && sed -n 3p "$WR_LOG" | grep -q '^versions deploy v-new@100% --message roc-cfw 0\.0\.3 .* --yes$' \
+    && sed -n 2p "$WR_LOG" | grep -q '^versions upload --message roc-cfw 0\.0\.4' \
+    && sed -n 3p "$WR_LOG" | grep -q '^versions deploy v-new@100% --message roc-cfw 0\.0\.4 .* --yes$' \
     && [ "$(lines "$WR_LOG")" = 3 ] && has out '^smoke ok   GET /health' && has out '^smoke ok   GET /data' && has out '^deploy: done' \
     && has err "rollback command: wrangler rollback v-old --message 'roc-cfw rollback' --yes" && [ "$(cat "$WR_STATE/live")" = new ] \
     && ok "deploy: success, 3 wrangler calls, smoke ok, rollback command printed" || { bad "deploy: success (code $code)"; cat out err "$WR_LOG"; }
@@ -326,7 +327,7 @@ FAKE
   [ $code = 4 ] && [ "$(sed -n 2p "$WR_LOG")" = "versions upload --message m9" ] && ! grep -q '^rollback' "$WR_LOG" && has out 'there is no rollback target' \
     && has out 'take the Worker down: wrangler delete$' && ok "deploy: --first, failed check keeps the new version, exit 4, next commands" || { bad "deploy: --first (code $code)"; cat out err "$WR_LOG"; }
   # --first on a Worker with a live version: exit 1 after the status call (the deploy would lose the rollback target).
-  rm -f "$WR_LOG"; touch "$WR_LOG"
+  rm -f "$WR_LOG"; touch "$WR_LOG"; rm -f "$WR_STATE/attempted" "$WR_STATE/deployed"
   PATH=$DPATH "$CFW" deploy --first >out 2>err; code=$?
   [ $code = 1 ] && [ "$(cat "$WR_LOG")" = "deployments status --json" ] && has err '\-\-first, but the Worker has a live version (v-old)' \
     && ok "deploy: --first with a live version, exit 1, nothing changed" || { bad "deploy: --first with a live version (code $code)"; cat err "$WR_LOG"; }
@@ -389,6 +390,107 @@ FAKE
   # No wrangler on PATH: exit 2 at the first wrangler call (still before any change).
   PATH="$WORK/nodebin:$WORK/tlnbin" "$CFW" deploy >out 2>err; code=$?
   [ $code = 2 ] && has err 'cannot start wrangler' && ok "deploy: no wrangler, exit 2" || { bad "deploy: no wrangler (code $code)"; cat err; }
+  cd "$WORK" || exit 1
+
+  # ---- 0.0.4 ----
+  # A failed `versions deploy`: roc-cfw reads the status itself (3 reads, `wait` seconds apart), then acts on it.
+  # The deploy applied (exit 1 after it applied): the status shows the new version, so the smoke checks run. Passed: exit 0.
+  dproject d20
+  WR_DEPLOY_CODE=1 PATH=$DPATH "$CFW" deploy --url "$BASE" --smoke /health --wait 0 --message m20 >out 2>err; code=$?
+  [ $code = 0 ] && [ "$(grep -c '^deployments status' "$WR_LOG")" = 2 ] && has out '^smoke ok   GET /health' && has out '^deploy: done' && has err 'the status read shows v-new' && ! grep -q '^rollback' "$WR_LOG" \
+    && ok "deploy: versions deploy failed but applied, status shows the new version, smoke checks run" || { bad "deploy: failed deploy that applied (code $code)"; cat out err "$WR_LOG"; }
+  # The same, and a smoke check fails: the normal rollback, exit 3.
+  dproject d20b
+  echo '{"health": 500}' > "$WR_STATE/new.json"
+  WR_DEPLOY_CODE=1 PATH=$DPATH "$CFW" deploy --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 3 ] && grep -q '^rollback v-old' "$WR_LOG" && has out 'rolled back to v-old' && ok "deploy: failed deploy that applied, smoke fails, rollback, exit 3" || { bad "deploy: failed deploy, rollback (code $code)"; cat out err "$WR_LOG"; }
+  # The deploy did not apply: 3 reads all show only the old version. Exit 1, nothing changed, no rollback call.
+  dproject d20c
+  WR_DEPLOY_CODE=1 WR_DEPLOY_APPLIES=no PATH=$DPATH "$CFW" deploy --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 1 ] && [ "$(grep -c '^deployments status' "$WR_LOG")" = 4 ] && ! grep -q '^rollback' "$WR_LOG" && has err 'the deploy did not apply. Nothing changed: the live version is v-old (v-new is uploaded, not deployed)' && ! has out 'smoke' \
+    && ok "deploy: failed deploy that did not apply, 3 reads, exit 1, nothing changed" || { bad "deploy: failed deploy, no apply (code $code)"; cat out err "$WR_LOG"; }
+  # The status is late: the first read still shows the old version, the second shows the new one. The new one wins.
+  dproject d20d
+  WR_DEPLOY_CODE=1 WR_STATUS_LAG=1 PATH=$DPATH "$CFW" deploy --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 0 ] && [ "$(grep -c '^deployments status' "$WR_LOG")" = 3 ] && has out '^deploy: done' && ok "deploy: failed deploy, a late status, the second read shows the new version" || { bad "deploy: late status (code $code)"; cat out err "$WR_LOG"; }
+  # The status cannot be read: exit 1 with the exact command and both versions. No rollback call.
+  dproject d20e
+  WR_DEPLOY_CODE=1 WR_STATUS_AFTER=fail PATH=$DPATH "$CFW" deploy --env staging --message m >out 2>err; code=$?
+  [ $code = 1 ] && [ "$(grep -c '^deployments status' "$WR_LOG")" = 4 ] && ! grep -q '^rollback' "$WR_LOG" && has err 'could not find the state' && has err 'Check it with: wrangler deployments status --json --env staging' \
+    && has err 'v-new may have traffic' && has err 'wrangler rollback v-old' && ok "deploy: failed deploy, status unreadable, exit 1, exact command and versions" || { bad "deploy: status unreadable (code $code)"; cat out err "$WR_LOG"; }
+  # --first: the failed deploy applied; the status shows the new version only, so the smoke checks run.
+  dproject d20f
+  WR_LIVE= WR_DEPLOY_CODE=1 PATH=$DPATH "$CFW" deploy --first --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 0 ] && has out '^smoke ok   GET /health' && ok "deploy: --first, failed deploy that applied, smoke checks run" || { bad "deploy: --first failed deploy (code $code)"; cat out err "$WR_LOG"; }
+
+  # Gradual deploy: each smoke check sends Cloudflare-Workers-Version-Overrides, so it reaches the new version.
+  # The fake server gives the old version to a request with no override while the deploy is split.
+  dproject d21
+  echo '{"health": 500}' > "$WR_STATE/new.json"
+  PATH=$DPATH "$CFW" deploy --percent 10 --worker shop-app --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 3 ] && has out 'smoke FAIL GET /health: status 500' && grep -q '^/health override=shop-app="v-new"$' "$WR_STATE/requests.log" && ! grep -q '^/health override=-$' "$WR_STATE/requests.log" \
+    && grep -q '^rollback v-old' "$WR_LOG" && ok "deploy: --percent 10, the check reaches the new version (override header), a bad new version is rolled back" || { bad "deploy: percent 10 override (code $code)"; cat out err "$WR_LOG" "$WR_STATE/requests.log"; }
+  # A good new version at 10%: the checks pass, and every check request has the header.
+  dproject d21b
+  PATH=$DPATH "$CFW" deploy --percent 10 --worker shop-app --url "$BASE" --smoke /health --smoke /data --wait 0 >out 2>err; code=$?
+  [ $code = 0 ] && [ "$(grep -c 'override=shop-app="v-new"$' "$WR_STATE/requests.log")" = 2 ] && [ "$(grep -c 'override=-$' "$WR_STATE/requests.log")" = 0 ] && has err 'Cloudflare-Workers-Version-Overrides' \
+    && ok "deploy: --percent 10, good version, each check request has the override header" || { bad "deploy: percent 10 good (code $code)"; cat out err "$WR_STATE/requests.log"; }
+  # The same-body check of a gradual deploy: the before read has no header (it reads the live version), the check after has one.
+  dproject d21c
+  echo '{"data": "data-v2"}' > "$WR_STATE/new.json"
+  PATH=$DPATH "$CFW" deploy --percent 10 --worker shop-app --url "$BASE" --smoke-same /data --wait 0 >out 2>err; code=$?
+  [ $code = 3 ] && [ "$(sed -n 1p "$WR_STATE/requests.log")" = "/data override=-" ] && [ "$(sed -n 2p "$WR_STATE/requests.log")" = '/data override=shop-app="v-new"' ] && has out 'the body is not the body before the deploy' \
+    && ok "deploy: --percent 10, same-body: the before read has no header, the check has" || { bad "deploy: percent 10 same-body (code $code)"; cat out err "$WR_STATE/requests.log"; }
+  # At 100%: no header at all, and no Worker name is needed.
+  dproject d21d
+  PATH=$DPATH "$CFW" deploy --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 0 ] && [ -s "$WR_STATE/requests.log" ] && ! grep -v 'override=-$' "$WR_STATE/requests.log" | grep -q . && ok "deploy: 100%, no override header" || { bad "deploy: 100% (code $code)"; cat out err "$WR_STATE/requests.log"; }
+  # No Worker name (no --worker, no worker key, no wrangler.toml): exit 2 before any wrangler call or change.
+  dproject d21e
+  PATH=$DPATH "$CFW" deploy --percent 10 --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 2 ] && [ ! -s "$WR_LOG" ] && ! has out STUB && has err 'needs the name of the Worker' && has err 'worker = ' && ok "deploy: --percent 10 with no Worker name, exit 2, nothing runs" || { bad "deploy: no Worker name (code $code)"; cat out err "$WR_LOG"; }
+  # The name comes from wrangler.toml (with --config and --env: <name>-<env>).
+  dproject d21f
+  printf 'name = "shop"\nmain = "worker.js"\n' > wrangler.toml
+  PATH=$DPATH "$CFW" deploy --percent 10 --config wrangler.toml --env staging --url "$BASE" --smoke /health --wait 0 >out 2>err; code=$?
+  [ $code = 0 ] && grep -q '^/health override=shop-staging="v-new"$' "$WR_STATE/requests.log" && ok "deploy: the Worker name is read from wrangler.toml (<name>-<env>)" || { bad "deploy: name from wrangler.toml (code $code)"; cat out err "$WR_STATE/requests.log"; }
+  # The key `worker` of roc-cfw.toml, and the dry run names the header.
+  dproject d21g
+  printf '[deploy]\nurl = "%s"\nworker = "shop-cfg"\npercent = 10\nwait = 0\n\n[[deploy.smoke]]\npath = "/health"\n' "$BASE" > roc-cfw.toml
+  PATH=$DPATH "$CFW" deploy --dry-run >out 2>err; code=$?
+  [ $code = 0 ] && has out 'Cloudflare-Workers-Version-Overrides: shop-cfg="<new version id>"' || { bad "deploy: dry run names the override (code $code)"; cat out err; }
+  PATH=$DPATH "$CFW" deploy >out 2>err; code=$?
+  [ $code = 0 ] && grep -q '^/health override=shop-cfg="v-new"$' "$WR_STATE/requests.log" && ok "deploy: worker key of roc-cfw.toml, dry run names the header" || { bad "deploy: worker key (code $code)"; cat out err "$WR_STATE/requests.log"; }
+  rm roc-cfw.toml
+
+  # The age check covers all inputs of the build. Each case: the wasm is newer than main.roc, then one input is newer than the wasm.
+  # A file that a source embeds with import "<file>" (not a .roc file).
+  dproject d22
+  printf 'import "schema.json" as schema : Str\n' >> main.roc; touch -d 2026-01-01T00:00:00 main.roc; touch schema.json
+  PATH=$DPATH "$CFW" deploy >out 2>err; code=$?
+  [ $code = 1 ] && [ ! -s "$WR_LOG" ] && has err 'app.wasm is older than ./schema.json' && ok "deploy: age check, an embedded data file is newer" || { bad "deploy: age check embedded (code $code)"; cat err; }
+  # A path package outside the app dir (a .roc file), and a path platform with an object file.
+  dproject d22b
+  mkdir -p ../shared-d22 ../plat-d22; touch -d 2026-01-01T00:00:00 ../shared-d22/main.roc ../plat-d22/main.roc; touch ../shared-d22/Util.roc
+  sed -i 's|^app \[event!\] {|app [event!] {\n\tshared: "../shared-d22/main.roc",|' main.roc; touch -d 2026-01-01T00:00:00 main.roc
+  PATH=$DPATH "$CFW" deploy >out 2>err; code=$?
+  [ $code = 1 ] && has err 'app.wasm is older than ./../shared-d22/Util.roc' && ok "deploy: age check, a .roc file of a path package outside the app dir" || { bad "deploy: age check path package (code $code)"; cat err; }
+  touch -d 2026-01-01T00:00:00 ../shared-d22/Util.roc; touch ../plat-d22/libhost.a
+  sed -i 's|^\tshared: .*|\tshared: "../shared-d22/main.roc",\n\thost: "../plat-d22/main.roc",|' main.roc; touch -d 2026-01-01T00:00:00 main.roc
+  PATH=$DPATH "$CFW" deploy >out 2>err; code=$?
+  [ $code = 1 ] && has err 'app.wasm is older than ./../plat-d22/libhost.a' && ok "deploy: age check, an object file of a path platform dir" || { bad "deploy: age check object (code $code)"; cat err; }
+  rm -rf ../shared-d22 ../plat-d22
+  # talon.toml (its scripts make the build) is newer than the wasm.
+  dproject d22c
+  touch talon.toml
+  PATH=$DPATH "$CFW" deploy >out 2>err; code=$?
+  [ $code = 1 ] && has err 'app.wasm is older than ./talon.toml' && ok "deploy: age check, talon.toml is newer" || { bad "deploy: age check talon.toml (code $code)"; cat err; }
+  # Outputs and deploy settings that are newer than the wasm do not count: worker.js, wrangler.toml, roc-cfw.toml, a README, .roc-cfw/.
+  dproject d22d
+  touch worker.js wrangler.toml roc-cfw.toml README.md; mkdir -p .hidden; touch .hidden/X.roc
+  printf '[deploy]\nwait = 0\n' > roc-cfw.toml
+  PATH=$DPATH "$CFW" deploy --dry-run >out 2>err; code=$?
+  [ $code = 0 ] && ! has err 'older than' && ok "deploy: age check ignores worker.js, wrangler.toml, roc-cfw.toml, a README, dot dirs" || { bad "deploy: age check outputs (code $code)"; cat err; }
   cd "$WORK" || exit 1
 
   # The real js/ of the platform repository (read only): the copy, then `cli.mjs sync` on a built example. Skipped when the repository is not there.

@@ -6,7 +6,7 @@
 
 ```text
 roc-cfw deploy [--file main.roc] [--js <dir>] [--wasm <file>] [--config <wrangler config>] [--env <name>]
-               [--message <text>] [--percent <1-100>] [--migrate <D1 binding>]...
+               [--message <text>] [--percent <1-100>] [--worker <name>] [--migrate <D1 binding>]...
                [--url <base URL>] [--smoke <path>[=<status>]]... [--smoke-same <path>[=<status>]]...
                [--wait <seconds>] [--timeout <seconds>] [--no-rollback] [--first] [--dry-run]
 ```
@@ -15,11 +15,12 @@ roc-cfw deploy [--file main.roc] [--js <dir>] [--wasm <file>] [--config <wrangle
 | --- | --- | --- |
 | `--file <app.roc>` | `main.roc` | The app file (as `sync`) |
 | `--js <dir>` | the platform `js/` | As `sync` |
-| `--wasm <file>` | `app.wasm` | The built app. With `--wasm`, the age check is not done (you gave the file). |
+| `--wasm <file>` | `app.wasm` | The built app. With `--wasm`, the age check is not done (you gave the file). Without it, the age check reads all inputs of the build (see "The age check"). |
 | `--config <file>` | wrangler finds it | Passed to `sync --check` and to each `wrangler` command |
 | `--env <name>` | none | Passed to each `wrangler` command as `--env <name>`. Selects `[deploy.env.<name>]` of `roc-cfw.toml`. |
 | `--message <text>` | `roc-cfw <version> <commit>` (`-dirty` when the tree has changes; no commit when there is no git) | The message of the upload and of the deploy |
-| `--percent <n>` | 100 | The traffic of the new version. Below 100: `new@n% old@(100-n)%` (a gradual deploy) |
+| `--percent <n>` | 100 | The traffic of the new version. Below 100: `new@n% old@(100-n)%` (a gradual deploy). The smoke checks then send a version override (see "Gradual deploys"). |
+| `--worker <name>` | the `name` of the wrangler config | The Worker name for the version override of a gradual deploy. Only needed with `--percent` below 100 and smoke checks. |
 | `--migrate <binding>` | none | Apply the pending D1 migrations of this binding after the upload and before the deploy. You can give it more than once. Migrations are forward-only (see "Migrations"). |
 | `--url <base>` | none | The base URL of the smoke checks (`https://...`) |
 | `--smoke <path>[=<status>]` | status 200 | A `GET <base><path>` after the deploy must give the status. The body is not compared. |
@@ -39,6 +40,7 @@ The smoke checks are a list, so a file is easier than flags. The file is `roc-cf
 url = "https://my-app.my-account.workers.dev"
 migrate = ["DB"]
 percent = 100
+# worker = "my-app"   # only for a gradual deploy; else the name of wrangler.toml is used
 rollback = true
 wait = 5
 timeout = 30
@@ -65,6 +67,7 @@ url = "https://my-app-staging.my-account.workers.dev"
 | `url` | string | `--url` replaces it |
 | `migrate` | array of strings | `--migrate` adds to it |
 | `percent` | integer 1 to 100 | `--percent` replaces it |
+| `worker` | string, a Worker name (lower case letters, digits, `-` `_` `.`; the first a letter) | `--worker` replaces it |
 | `rollback` | boolean | `--no-rollback` sets false |
 | `wait` | integer, seconds | `--wait` replaces it |
 | `timeout` | integer, seconds, 1 or more | `--timeout` replaces it |
@@ -110,7 +113,7 @@ Why this file, and not another place:
 
 ```text
 1 preflight (local only)
-    app.wasm is there; it is not older than a .roc file under the app directory (not with --wasm)
+    app.wasm is there; it is not older than an input of the build (not with --wasm): see "The age check"
     shim, then: node .roc-cfw/cli.mjs sync --check --file <app> --wasm <wasm> [--config <c>]
       (shim hash, manifest against the wrangler config, bindings, crons, nightly range)
     a failure: stop. No wrangler command ran.
@@ -127,7 +130,12 @@ Why this file, and not another place:
     wrangler d1 migrations apply <b> --remote  (no terminal on stdin: wrangler asks no question)
     wrangler d1 migrations list <b> --remote   -> the pending list must be empty, else stop, exit 1
 6 deploy: wrangler versions deploy <new>@<p>% [<old>@<100-p>%] --message <m> --yes
+    a failure: read wrangler deployments status --json (3 reads, <wait> seconds apart), then:
+      the new version has traffic: go on to step 7 (the deploy worked)
+      only the old version has traffic: stop, exit 1, nothing changed
+      the state is not found: stop, exit 1, with the status command and both version ids
 7 smoke: wait, then each check (3 tries, <wait> seconds apart, <timeout> seconds for each request)
+    with --percent below 100: each check sends the header Cloudflare-Workers-Version-Overrides: <worker>="<new>"
 8 a check fails: wrangler rollback <old> --message "roc-cfw: smoke check failed" --yes (not with --no-rollback or --first)
 ```
 
@@ -137,7 +145,7 @@ Each `wrangler` command gets `--env <name>` and `--config <file>` when you give 
 | --- | --- |
 | 4 (upload) | No change |
 | 5 (migrations) | A new version with no traffic. The live version did not change. |
-| 6 (deploy) | The applied migrations stay. The live version did not change. |
+| 6 (deploy), the command fails | roc-cfw reads the status: the deploy worked (go on), did not apply (the live version did not change), or the state is not found (see exit 1). The applied migrations stay. |
 
 ## Migrations
 
@@ -152,9 +160,48 @@ D1 migrations are forward-only. `wrangler rollback` changes only the code: a rol
 | The pending list must be empty after the apply | The exit code of `apply` does not show a "no" or a cancelled migration. A pending migration after the apply stops the deploy (exit 1) before the new version gets traffic. |
 | The report names the applied migrations | After a stop or a rollback, the line `schema: migrated (...)` names each applied migration. They stay. |
 
+## The age check
+
+Step 1 compares `app.wasm` with the inputs of the build. It reads only the file times, so it is fast (no hash). One input that is newer than the wasm stops the deploy (exit 1) and names the newest one. `--wasm <file>` skips the check.
+
+The build is `roc build --target=wasm32 ... main.roc`, started by the `build` or `check` script of `talon.toml`. The inputs are:
+
+| Input | How roc-cfw finds it |
+| --- | --- |
+| Source files (`.roc`) | All of them under the directory of the app file |
+| Path packages and a path platform | The path entries of the header of the app file (for example `shared: "../shared/main.roc"`): all sources under their directories (also when a directory is outside the app directory) |
+| Objects of a path platform | `.a`, `.o` and `.obj` files under the same directories |
+| Embedded files | A file that a source names with `import "<file>" as name : <type>`, from the directory of that source (any file type) |
+| `talon.toml` | In each walked directory: its scripts set the build command |
+
+| Not an input | Why |
+| --- | --- |
+| Packages and a platform with a release URL | The hash in the header pins the bytes. A change of the header is a change of `main.roc`. |
+| `worker.js`, `.roc-cfw/`, `wrangler.toml`, `wrangler.jsonc` | `sync` writes them after the build, or they are deploy settings that `sync --check` verifies |
+| `roc-cfw.toml` | Deploy settings only |
+| Directories that start with `.`, and `node_modules` | Tool state |
+
+The walk goes down 8 levels in each directory. Talon has no lock file (the header is the lock), so there is none to check. If the check names a file that does not change the build (for example a `talon.toml` edit of a `[tools]` entry), build again or use `--wasm app.wasm`.
+
 ## Gradual deploys
 
-`--percent <n>` below 100 deploys `new@n% old@(100-n)%`. A smoke check can then reach the old or the new version. A failed check rolls back to the old version at 100%.
+`--percent <n>` below 100 deploys `new@n% old@(100-n)%`. A request with no override reaches the old or the new version by chance, so a check could pass on the old version. A failed check rolls back to the old version at 100%.
+
+### Smoke checks target the new version
+
+With `--percent` below 100 and smoke checks, each check request has the header `Cloudflare-Workers-Version-Overrides: <worker>="<new version id>"` (a Dictionary Structured Header, RFC 8941; Cloudflare docs, "Version overrides"). Cloudflare then gives the request to that version. The before reads of same-body checks have no header: they read the live (old) version before the deploy.
+
+| Item | Rule |
+| --- | --- |
+| Worker name | `--worker`, else `worker` in `roc-cfw.toml` (an env table can replace it), else `name` of the wrangler TOML config (`--config`, else `wrangler.toml`; with `--env <e>`: `[env.<e>].name`, else `<name>-<e>`). No name: exit 2 before any change. |
+| Name form | Lower case letters, digits, `-` `_` `.`; the first a letter (a header key). Else exit 2. |
+| 100% | No header. Only the new version has traffic. No Worker name is needed. |
+| Dry run | The plan has a `target:` line with the header. |
+| After a failed `versions deploy` | The header is used only when the status read shows more than one version. |
+
+Why a header and not the preview URL of the version: the header works with any URL that reaches the Worker (`workers.dev` or a custom domain) and the check path stays the same. A preview URL needs `workers.dev` previews to be on, is another host, and does not run the routes and the zone rules of a custom domain.
+
+Limits (from Cloudflare): the override works only when the version is in the current deployment (it is, from step 6). A location that has not got the new deployment yet ignores the header, and the request goes by the percent, with no error. The 3 tries and `--wait` cover a short delay. A check cannot prove which version answered. If your app has a version metadata binding, put the id in the response of a smoke path and use a same-body check on it.
 
 `roc-cfw deploy` has no command to finish a gradual deploy. When the live deployment has two versions, the next `roc-cfw deploy` stops with exit 1 and prints, for each version, the command that gives it 100%:
 
@@ -182,8 +229,8 @@ The codes 0, 1 and 2 have the meaning that they have for `sync`.
 | Code | When | State of the Worker |
 | --- | --- | --- |
 | 0 | All steps passed (or the dry run passed) | The new version is live |
-| 1 | A failure before the new version got traffic: preflight, the live version read (also: a gradual deploy in progress, `--first` with a live version), a before read, the upload, a migration that did not apply, the deploy command | The old version is live. The applied migrations stay (the message names them). After a failed `versions deploy`, check it with the printed rollback command. |
-| 2 | A bad command line or `roc-cfw.toml`, a tool (`node`, `wrangler`) that does not start, an api of the platform that this version does not know | No change |
+| 1 | A failure before the new version got traffic: preflight, the live version read (also: a gradual deploy in progress, `--first` with a live version), a before read, the upload, a migration that did not apply, the deploy command (when the status read shows that it did not apply, or when the state is not found) | The old version is live. The applied migrations stay (the message names them). When the state is not found, the message names the status command and both versions: the new version can have traffic. |
+| 2 | A bad command line or `roc-cfw.toml` (also: `--percent` below 100 with smoke checks and no Worker name), a tool (`node`, `wrangler`) that does not start, an api of the platform that this version does not know | No change |
 | 3 | A smoke check failed, and the rollback passed | The old version is live. The applied migrations stay (line `schema:`). |
 | 4 | A smoke check failed, and there was no rollback (`--no-rollback`, `--first`, or the rollback failed) | The new version is live |
 | n | The exit code of `sync --check` (1 or 2), as `sync` | No change |
